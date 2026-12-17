@@ -1,0 +1,31 @@
+name: تست دسترسی به دیوار
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check access to Divar and Telegram
+        run: |
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
+          check () {
+            NAME="$1"; shift
+            OUT=$(curl -s -o /tmp/body -w "%{http_code} %{time_total}" --max-time 20 -A "$UA" "$@" 2>&1) || OUT="FAILED ($OUT)"
+            SIZE=$(wc -c < /tmp/body 2>/dev/null || echo 0)
+            echo "$NAME => $OUT  size=$SIZE"
+            echo "| $NAME | $OUT | $SIZE |" >> $GITHUB_STEP_SUMMARY
+          }
+          echo "| test | status / time | size |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "Server IP / country:"; curl -s --max-time 10 https://ipinfo.io/json | head -c 300; echo
+          check "divar.ir (site)"            "https://divar.ir/s/iran/mobile-phones"
+          check "api.divar.ir (ad details)"  "https://api.divar.ir/v8/posts-v2/web/wajUvRyJ"
+          check "api.divar.ir (search)"      -X POST -H "Content-Type: application/json" -d '{"city_ids":["1"],"search_data":{"query":"iphone"}}' "https://api.divar.ir/v8/postlist/w/search"
+          check "divarcdn (images)"          "https://s100.divarcdn.com/"
+          check "Telegram API"               "https://api.telegram.org/"
+          check "Bale API"                   "https://tapi.bale.ai/"
+          echo
+          echo "If the divar lines show 200 (or 4xx) with a size above 0, Divar is reachable from GitHub."
+          echo "If they show FAILED / 000 / timeout, Divar blocks servers outside Iran."
