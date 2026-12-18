@@ -2,7 +2,7 @@ name: ربات قیمت دیوار
 
 on:
   schedule:
-    - cron: '17 * * * *'   # هر ساعت (GitHub ممکنه چند دقیقه دیرتر اجرا کنه)
+    - cron: '*/20 * * * *'   # هر ۲۰ دقیقه (GitHub بعضی اجراها رو جا می‌ندازه یا دیر اجرا می‌کنه)
   workflow_dispatch:
     inputs:
       report:
