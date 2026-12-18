@@ -218,46 +218,101 @@ async function tg(method, payload, isForm = false) {
   }
   return null;
 }
-async function chatId() {
-  if (CHAT_ENV) return CHAT_ENV;
+// ---------- اعضا: صاحب ربات + کسایی که صاحب ربات تأییدشون کرده ----------
+state.subs ||= []; state.pending ||= {}; state.pinned ||= {};
+async function owner() {
+  if (CHAT_ENV) return String(CHAT_ENV);
   if (state.chatId) return state.chatId;
   if (!TOKEN) return null;
   const j = await tg('getUpdates', { limit: 100 });
   const msg = (j?.result || []).map((u) => u.message).find((m) => m && m.chat?.type === 'private');
-  if (msg) { state.chatId = String(msg.chat.id); log('chat id found'); return state.chatId; }
+  if (msg) { state.chatId = String(msg.chat.id); log('owner chat found'); return state.chatId; }
   log('⚠️ هنوز کسی به ربات پیام نداده. توی تلگرام ربات رو باز کن و /start بزن.');
   return null;
 }
-async function send(text, markup) {
-  const id = await chatId(); if (!id && !DRY) return [];
-  const ids = [];
-  // تلگرام حداکثر ۴۰۹۶ کاراکتر قبول می‌کنه
+async function members() {
+  const o = await owner();
+  return [...new Set([o, ...state.subs].filter(Boolean))];
+}
+// پیام‌هایی که به ربات رسیده: درخواست عضویت، تأیید، حذف
+async function processUpdates() {
+  if (!TOKEN || DRY) return [];
+  const o = await owner(); if (!o) return [];
+  const j = await tg('getUpdates', { offset: state.updOffset || 0, limit: 100, allowed_updates: ['message'] });
+  const approved = [];
+  for (const u of j?.result || []) {
+    state.updOffset = u.update_id + 1;
+    const m = u.message; if (!m || m.chat?.type !== 'private') continue;
+    const id = String(m.chat.id), text = (m.text || '').trim();
+    const name = [m.from?.first_name, m.from?.last_name].filter(Boolean).join(' ') + (m.from?.username ? ` (@${m.from.username})` : '');
+    if (id === o) {
+      let mm;
+      if ((mm = text.match(/^\/ok\s+(-?\d+)/))) {
+        const t = mm[1];
+        if (!state.subs.includes(t)) state.subs.push(t);
+        const who = state.pending[t]?.name || t; delete state.pending[t];
+        approved.push(t);
+        await tg('sendMessage', { chat_id: o, text: `✅ ${who} عضو شد. از این به بعد همه‌ی پیام‌ها براش هم میره.` });
+        await tg('sendMessage', { chat_id: t, text: '✅ عضویتت تأیید شد! از این به بعد لیست قیمت روزانه و فرصت‌های خرید برات میاد. لیست امروز هم همین الان میاد.' });
+      } else if ((mm = text.match(/^\/(del|remove)\s+(-?\d+)/))) {
+        state.subs = state.subs.filter((x) => x !== mm[2]);
+        delete state.pinned[mm[2]];
+        await tg('sendMessage', { chat_id: o, text: `🗑 ${mm[2]} از اعضا حذف شد.` });
+      } else if (/^\/(members|list)/.test(text)) {
+        await tg('sendMessage', { chat_id: o, text: state.subs.length ? '👥 اعضا:\n' + state.subs.map((x) => `${state.names?.[x] || ''} ${x} — حذف: /del ${x}`).join('\n') : 'هنوز عضوی جز خودت نیست.' });
+      }
+      continue;
+    }
+    if (state.subs.includes(id)) { if (/^\/start/.test(text)) await tg('sendMessage', { chat_id: id, text: 'تو عضو هستی ✅ پیام‌ها خودکار برات میان.' }); continue; }
+    if (/^\/start/.test(text) && !state.pending[id]) {
+      state.pending[id] = { name, ts: Date.now() };
+      (state.names ||= {})[id] = name;
+      await tg('sendMessage', { chat_id: id, text: '👋 سلام! درخواست عضویتت برای مدیر ربات فرستاده شد. بعد از تأیید، لیست قیمت و فرصت‌های خرید برات میاد.' });
+      await tg('sendMessage', { chat_id: o, text: `👤 ${name} می‌خواد عضو ربات بشه.\nبرای تأیید این دستور رو برای ربات بفرست:\n/ok ${id}`, reply_markup: { inline_keyboard: [[{ text: '📋 کپی دستور تأیید', copy_text: { text: `/ok ${id}` } }]] } });
+    }
+  }
+  return approved;
+}
+function splitParts(text) {
   const parts = []; let cur = '';
   for (const block of text.split('\n\n')) { if ((cur + '\n\n' + block).length > 3900) { parts.push(cur); cur = block; } else cur = cur ? cur + '\n\n' + block : block; }
   if (cur) parts.push(cur);
-  for (let i = 0; i < parts.length; i++) {
-    const body = { chat_id: id, text: parts[i], parse_mode: 'HTML', disable_web_page_preview: true };
-    if (markup && i === parts.length - 1) body.reply_markup = markup;
-    const r = await tg('sendMessage', body);
-    if (r?.result?.message_id) ids.push(r.result.message_id);
-    await sleep(400);
+  return parts;
+}
+// ارسال برای همه‌ی اعضا (یا فقط کسایی که مشخص شده). خروجی: شناسه‌ی اولین پیام برای هر نفر
+async function send(text, markup, to) {
+  const targets = to || await members();
+  const first = {};
+  for (const id of targets.length ? targets : (DRY ? ['dry'] : [])) {
+    const parts = splitParts(text);
+    for (let i = 0; i < parts.length; i++) {
+      const body = { chat_id: id, text: parts[i], parse_mode: 'HTML', disable_web_page_preview: true };
+      if (markup && i === parts.length - 1) body.reply_markup = markup;
+      const r = await tg('sendMessage', body);
+      if (i === 0 && r?.result?.message_id) first[id] = r.result.message_id;
+      await sleep(350);
+    }
   }
-  return ids;
+  return first;
 }
-// پین کردن لیست قیمت امروز و برداشتن پین دیروز
-async function pinReport(msgId) {
-  const id = await chatId(); if (!id || !msgId) return;
-  if (state.pinnedId) await tg('unpinChatMessage', { chat_id: id, message_id: state.pinnedId });
-  const r = await tg('pinChatMessage', { chat_id: id, message_id: msgId, disable_notification: true });
-  if (r?.ok) state.pinnedId = msgId;
+// پین کردن لیست قیمت امروز و برداشتن پین قبلی (برای هر نفر جدا)
+async function pinReport(first) {
+  if (state.pinnedId && state.chatId && !state.pinned[state.chatId]) { state.pinned[state.chatId] = state.pinnedId; delete state.pinnedId; }
+  for (const [id, msgId] of Object.entries(first || {})) {
+    if (state.pinned[id]) await tg('unpinChatMessage', { chat_id: id, message_id: state.pinned[id] });
+    const r = await tg('pinChatMessage', { chat_id: id, message_id: msgId, disable_notification: true });
+    if (r?.ok) state.pinned[id] = msgId;
+  }
 }
-async function sendFile(name, content, caption) {
-  const id = await chatId(); if (!id && !DRY) return;
+async function sendFile(name, content, caption, to) {
+  const targets = to || await members();
   if (DRY) { save('_dry_' + name, content); return tg('sendDocument', { caption }, true); }
-  const fd = new FormData();
-  fd.append('chat_id', id); fd.append('caption', caption); fd.append('parse_mode', 'HTML');
-  fd.append('document', new Blob(['\ufeff' + content], { type: 'text/csv' }), name);
-  return tg('sendDocument', fd, true);
+  for (const id of targets) {
+    const fd = new FormData();
+    fd.append('chat_id', id); fd.append('caption', caption); fd.append('parse_mode', 'HTML');
+    fd.append('document', new Blob(['\ufeff' + content], { type: 'text/csv' }), name);
+    await tg('sendDocument', fd, true);
+  }
 }
 
 // ---------- قالب پیام‌ها ----------
@@ -316,7 +371,7 @@ function pctBadge(cur, old) {
   return ` ${d > 0 ? '▲' : '▼'}${fmt(Math.abs(d))}٪`;
 }
 const stoNum = (s) => (/TB/.test(s) ? 1024 * parseInt(s) : parseInt(s) || 0);
-async function sendReport(pool, estimate, deals, tNow) {
+async function sendReport(pool, estimate, deals, tNow, to) {
   const snap = snapshot(pool);
   const prev = [...history].reverse().find((h) => NOW - h.ts >= 20 * HOUR && NOW - h.ts <= 40 * HOUR);
   const week = [...history].reverse().find((h) => NOW - h.ts >= 6.5 * DAY && NOW - h.ts <= 8 * DAY);
@@ -340,8 +395,8 @@ async function sendReport(pool, estimate, deals, tNow) {
     if (!rows.length) { const t = parts(g, m); if (t) rows.push(`  ${t}`); }
     if (rows.length) lines.push(`📱 <b>${esc(m)}</b>\n${rows.join('\n')}`);
   }
-  const ids = await send(lines.join('\n\n'));
-  await pinReport(ids[0]);
+  const first = await send(lines.join('\n\n'), null, to);
+  await pinReport(first);
 
   // ---- پیام ۲: همدان
   const h = [];
@@ -349,7 +404,7 @@ async function sendReport(pool, estimate, deals, tNow) {
   h.push(`🔥 <b>فرصت‌های فعال ${esc(city)}</b>: ${fmt(active.length)} مورد` + (active.length ? '\n' + active.slice(0, 10).map((a) => `• <a href="https://divar.ir/v/${a.tok}">${esc(a.m)} ${esc(stoLabel(a.s) !== '؟' ? stoLabel(a.s) : '')} ${esc(a.col !== '؟' ? a.col : '')}</a> — ${M(a.p)} (${fmt(a.deal)}٪ زیر بازار)`).join('\n') : ''));
   const sold24 = sold.filter((x) => NOW - x.ts <= DAY);
   if (sold24.length) h.push(`✅ <b>فروش‌رفته‌های ${esc(city)} در ۲۴ ساعت گذشته</b> (تخمینی): ${fmt(sold24.length)}\n` + Object.entries(groupBy(sold24, (x) => x.m)).map(([m, l]) => `• ${esc(m)}: ${fmt(l.length)} عدد، میانه ${M(median(l.map((x) => x.p)))}`).join('\n'));
-  await send(h.join('\n\n'));
+  await send(h.join('\n\n'), null, to);
 
   // فایل کامل: مدل × حافظه × رنگ × وضعیت
   const rows = [['مدل', 'حافظه', 'رنگ', 'وضعیت', 'تعداد', 'میانه (تومان)', 'میانگین (تومان)', 'کمترین', 'بیشترین', 'خرید پیشنهادی', 'میانگین باتری', 'میانه دیروز', 'میانه هفته قبل']];
@@ -363,13 +418,14 @@ async function sendReport(pool, estimate, deals, tNow) {
     rows.push([m, stoLabel(s), col, c, g.length, Math.round(med), Math.round(mean(p)), Math.min(...p), Math.max(...p), Math.round(med * (1 - CFG.margin / 100)), bats.length ? Math.round(mean(bats)) : '', prev?.snap?.[`${m}|${c}`] ? prev.snap[`${m}|${c}`] * 1e6 : '', week?.snap?.[`${m}|${c}`] ? week.snap[`${m}|${c}`] * 1e6 : '']);
   }
   const csv = rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
-  await sendFile(`iphone-prices-${tNow.date}-${tNow.hour}.csv`, csv, '📎 جدول کامل به تفکیک حافظه و رنگ (با اکسل باز کن)');
+  await sendFile(`iphone-prices-${tNow.date}-${tNow.hour}.csv`, csv, '📎 جدول کامل به تفکیک حافظه و رنگ (با اکسل باز کن)', to);
   return snap;
 }
 
 // ================= اجرا =================
 (async () => {
   log(`start — ${Object.keys(ads).length} ads in memory, first run: ${firstRun}`);
+  const approvedNow = await processUpdates(); // درخواست‌های عضویت و تأییدها
   // ۱) جستجو
   let okModels = 0, freshTotal = 0;
   for (const bm of CFG.models) {
@@ -455,6 +511,8 @@ async function sendReport(pool, estimate, deals, tNow) {
     snapDone = true;
     history.push({ ts: NOW, snap });
   }
+  // عضوهای تازه‌تأییدشده لیست امروز رو همین الان می‌گیرن
+  if (approvedNow.length && !snapDone) await sendReport(pool, estimate, deals, tNow, approvedNow);
   if (!snapDone && (!history.length || NOW - history[history.length - 1].ts > 6 * HOUR)) history.push({ ts: NOW, snap: snapshot(pool) });
 
   // ۶) نظافت و ذخیره
