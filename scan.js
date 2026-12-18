@@ -228,13 +228,28 @@ async function chatId() {
   log('⚠️ هنوز کسی به ربات پیام نداده. توی تلگرام ربات رو باز کن و /start بزن.');
   return null;
 }
-async function send(text) {
-  const id = await chatId(); if (!id && !DRY) return;
+async function send(text, markup) {
+  const id = await chatId(); if (!id && !DRY) return [];
+  const ids = [];
   // تلگرام حداکثر ۴۰۹۶ کاراکتر قبول می‌کنه
   const parts = []; let cur = '';
   for (const block of text.split('\n\n')) { if ((cur + '\n\n' + block).length > 3900) { parts.push(cur); cur = block; } else cur = cur ? cur + '\n\n' + block : block; }
   if (cur) parts.push(cur);
-  for (const p of parts) { await tg('sendMessage', { chat_id: id, text: p, parse_mode: 'HTML', disable_web_page_preview: true }); await sleep(400); }
+  for (let i = 0; i < parts.length; i++) {
+    const body = { chat_id: id, text: parts[i], parse_mode: 'HTML', disable_web_page_preview: true };
+    if (markup && i === parts.length - 1) body.reply_markup = markup;
+    const r = await tg('sendMessage', body);
+    if (r?.result?.message_id) ids.push(r.result.message_id);
+    await sleep(400);
+  }
+  return ids;
+}
+// پین کردن لیست قیمت امروز و برداشتن پین دیروز
+async function pinReport(msgId) {
+  const id = await chatId(); if (!id || !msgId) return;
+  if (state.pinnedId) await tg('unpinChatMessage', { chat_id: id, message_id: state.pinnedId });
+  const r = await tg('pinChatMessage', { chat_id: id, message_id: msgId, disable_notification: true });
+  if (r?.ok) state.pinnedId = msgId;
 }
 async function sendFile(name, content, caption) {
   const id = await chatId(); if (!id && !DRY) return;
@@ -270,7 +285,11 @@ function dealMsg(a, kind) {
   return `${kind === 'drop' ? '📉 <b>کاهش قیمت</b> — ' : '🔥 '}<b>${esc(a.m)}</b> — <b>${fmt(a.deal)}٪ زیر بازار</b>\n` +
     `💰 <b>${M(a.p)} میلیون</b> (بازار ایران ≈ ${M(a.exp)} میلیون، از ${fmt(a.expN)} آگهی ${esc(a.basis || 'هم‌مدل')})\n` +
     `${esc(specs(a))}\n📍 ${esc(a.city)}${a.dist ? '، ' + esc(a.dist) : ''}\n${esc(badges(a))}\n` +
-    `<a href="${url}">${esc(a.t)}</a>\n💬 پیام پیشنهادی (${M(offer(a))} میلیون):\n<code>${esc(msg)}</code>`;
+    `<a href="${url}">${esc(a.t)}</a>\n💬 پیشنهاد قیمت: <b>${M(offer(a))} میلیون</b>`;
+}
+function dealButtons(a) {
+  const msg = `سلام وقت بخیر. آگهی «${a.t}» رو دیدم، هنوز موجوده؟ اگه روی ${M(offer(a))} میلیون تومان توافق کنیم، امروز نقدی و حضوری برمی‌دارم.`;
+  return { inline_keyboard: [[{ text: '🔗 دیدن آگهی', url: `https://divar.ir/v/${a.tok}` }, { text: '📋 کپی پیام پیشنهادی', copy_text: { text: msg.slice(0, 256) } }]] };
 }
 
 // ================= ۴) فرصت‌های همدان =================
@@ -279,52 +298,58 @@ function findDuplicates(pool) {
 }
 
 // ================= ۵) گزارش =================
-function tehranNow() {
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Tehran', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hour12: false }).formatToParts(new Date()).map((x) => [x.type, x.value]));
+function tehranNow(ts = Date.now()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Tehran', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hour12: false }).formatToParts(new Date(ts)).map((x) => [x.type, x.value]));
   return { date: `${p.year}-${p.month}-${p.day}`, hour: +p.hour % 24 };
 }
 const condOrder = ['کارکرده', 'در حد نو', 'نو'];
 function snapshot(pool) {
   const snap = {};
   for (const [k, g] of Object.entries(groupBy(pool, (a) => `${a.m}|${a.c}`))) if (g.length >= 3) snap[k] = Math.round(median(g.map((a) => a.p)) / 1e5) / 10;
+  for (const [k, g] of Object.entries(groupBy(pool.filter((a) => a.s && a.s !== '؟'), (a) => `${a.m}|${a.s}|${a.c}`))) if (g.length >= 3) snap[k] = Math.round(median(g.map((a) => a.p)) / 1e5) / 10;
   return snap;
 }
 function pctBadge(cur, old) {
   if (old == null || !cur) return '';
   const d = (cur - old) / old * 100;
-  if (Math.abs(d) < 1) return ' (=)';
-  return ` (${d > 0 ? '▲' : '▼'}${fmt(Math.abs(d))}٪)`;
+  if (Math.abs(d) < 1) return '';
+  return ` ${d > 0 ? '▲' : '▼'}${fmt(Math.abs(d))}٪`;
 }
+const stoNum = (s) => (/TB/.test(s) ? 1024 * parseInt(s) : parseInt(s) || 0);
 async function sendReport(pool, estimate, deals, tNow) {
   const snap = snapshot(pool);
   const prev = [...history].reverse().find((h) => NOW - h.ts >= 20 * HOUR && NOW - h.ts <= 40 * HOUR);
   const week = [...history].reverse().find((h) => NOW - h.ts >= 6.5 * DAY && NOW - h.ts <= 8 * DAY);
   const city = CFG.dealCity;
-  const lines = [];
-  lines.push(`📊 <b>گزارش قیمت آیفون</b> — ${new Date().toLocaleDateString('fa-IR', { timeZone: 'Asia/Tehran' })} ساعت ${fmt(tNow.hour)}\nکل ایران، آگهی‌های ${fmt(CFG.marketDays)} روز اخیر · قیمت‌ها به <b>میلیون تومان</b> · میانه\n(▲▼ = تغییر نسبت به دیروز${week ? '؛ هفته‌ی قبل توی فایل' : ''})`);
+  const k = 1 - CFG.margin / 100;
+  // ---- پیام ۱ (پین می‌شه): لیست قیمت — میانگین بازار و قیمت خرید
+  const dateFa = new Date().toLocaleDateString('fa-IR', { timeZone: 'Asia/Tehran', weekday: 'long', day: 'numeric', month: 'long' });
+  const lines = [`📋 <b>لیست قیمت آیفون — ${dateFa}</b>\nقیمت بازار کل ایران (میانه‌ی ${fmt(CFG.marketDays)} روز اخیر) ← <b>قیمت خرید تو</b> (${fmt(CFG.margin)}٪ سود)\nبه میلیون تومان · ▲▼ = تغییر نسبت به دیروز`];
+  const cell = (list, key) => {
+    if (list.length < 3) return null;
+    const med = median(list.map((a) => a.p));
+    return `${M(med)} ← <b>${M(med * k)}</b>${pctBadge(med / 1e6, prev?.snap?.[key])}`;
+  };
   const byModel = groupBy(pool, (a) => a.m);
   for (const m of MODEL_ORDER) {
     const g = byModel[m]; if (!g || g.length < 3) continue;
-    const parts = condOrder.map((c) => {
-      const l = g.filter((a) => a.c === c); if (l.length < 3) return null;
-      const med = median(l.map((a) => a.p));
-      return `${c}: <b>${M(med)}</b>${pctBadge(med / 1e6, prev?.snap?.[`${m}|${c}`])}`;
-    }).filter(Boolean);
-    const used = g.filter((a) => a.c === 'کارکرده');
-    const buy = used.length >= 3 ? median(used.map((a) => a.p)) * (1 - CFG.margin / 100) : null;
-    const local = Object.values(ads).filter((a) => a.m === m && a.city === city && !a.gone && a.p && NOW - a.last <= CFG.marketDays * DAY && !excluded(a.t));
-    const cheapest = local.length ? Math.min(...local.map((a) => a.p)) : null;
-    const bats = g.map((a) => a.bat).filter((b) => typeof b === 'number');
-    lines.push(`📱 <b>${esc(m)}</b> — ${fmt(g.length)} آگهی\n${parts.join(' · ')}\n` +
-      `${buy ? `🛒 خرید پیشنهادی (کارکرده): <b>${M(buy)}</b>` : ''}${bats.length >= 5 ? ` · 🔋 میانگین باتری ${fmt(mean(bats))}٪` : ''}\n` +
-      `📍 ${esc(city)}: ${local.length ? `${fmt(local.length)} آگهی، ارزون‌ترین ${M(cheapest)}` : 'آگهی نداره'}`);
+    const rows = [];
+    const stos = Object.entries(groupBy(g.filter((a) => a.s && a.s !== '؟'), (a) => a.s)).filter(([, l]) => l.length >= 4).sort((x, y) => stoNum(x[0]) - stoNum(y[0]));
+    const parts = (list, keyBase) => ['کارکرده', 'در حد نو'].map((c) => { const v = cell(list.filter((a) => a.c === c), `${keyBase}|${c}`); return v ? `${c === 'کارکرده' ? 'کارکرده' : 'درحدنو'} ${v}` : null; }).filter(Boolean).join(' · ');
+    if (stos.length) for (const [st, l] of stos) { const t = parts(l, `${m}|${st}`); if (t) rows.push(`  ${stoLabel(st)}: ${t}`); }
+    if (!rows.length) { const t = parts(g, m); if (t) rows.push(`  ${t}`); }
+    if (rows.length) lines.push(`📱 <b>${esc(m)}</b>\n${rows.join('\n')}`);
   }
-  // فرصت‌های فعال و فروش‌رفته‌ها
+  const ids = await send(lines.join('\n\n'));
+  await pinReport(ids[0]);
+
+  // ---- پیام ۲: همدان
+  const h = [];
   const active = deals.filter((a) => !(a.flags || []).length && a.deal <= 35 && !hiddenShop(a)).sort((x, y) => y.deal - x.deal);
-  lines.push(`🔥 <b>فرصت‌های فعال ${esc(city)}</b>: ${fmt(active.length)} مورد` + (active.length ? '\n' + active.slice(0, 8).map((a) => `• <a href="https://divar.ir/v/${a.tok}">${esc(a.m)} ${esc(stoLabel(a.s) !== '؟' ? stoLabel(a.s) : '')} ${esc(a.col !== '؟' ? a.col : '')}</a> — ${M(a.p)} (${fmt(a.deal)}٪ زیر بازار)`).join('\n') : ''));
+  h.push(`🔥 <b>فرصت‌های فعال ${esc(city)}</b>: ${fmt(active.length)} مورد` + (active.length ? '\n' + active.slice(0, 10).map((a) => `• <a href="https://divar.ir/v/${a.tok}">${esc(a.m)} ${esc(stoLabel(a.s) !== '؟' ? stoLabel(a.s) : '')} ${esc(a.col !== '؟' ? a.col : '')}</a> — ${M(a.p)} (${fmt(a.deal)}٪ زیر بازار)`).join('\n') : ''));
   const sold24 = sold.filter((x) => NOW - x.ts <= DAY);
-  if (sold24.length) lines.push(`✅ <b>فروش‌رفته‌های ${esc(city)} در ۲۴ ساعت گذشته</b> (تخمینی): ${fmt(sold24.length)}\n` + Object.entries(groupBy(sold24, (x) => x.m)).map(([m, l]) => `• ${esc(m)}: ${fmt(l.length)} عدد، میانه ${M(median(l.map((x) => x.p)))}`).join('\n'));
-  await send(lines.join('\n\n'));
+  if (sold24.length) h.push(`✅ <b>فروش‌رفته‌های ${esc(city)} در ۲۴ ساعت گذشته</b> (تخمینی): ${fmt(sold24.length)}\n` + Object.entries(groupBy(sold24, (x) => x.m)).map(([m, l]) => `• ${esc(m)}: ${fmt(l.length)} عدد، میانه ${M(median(l.map((x) => x.p)))}`).join('\n'));
+  await send(h.join('\n\n'));
 
   // فایل کامل: مدل × حافظه × رنگ × وضعیت
   const rows = [['مدل', 'حافظه', 'رنگ', 'وضعیت', 'تعداد', 'میانه (تومان)', 'میانگین (تومان)', 'کمترین', 'بیشترین', 'خرید پیشنهادی', 'میانگین باتری', 'میانه دیروز', 'میانه هفته قبل']];
@@ -407,11 +432,11 @@ async function sendReport(pool, estimate, deals, tNow) {
   if (firstRun) {
     const good = deals.filter((a) => !(a.flags || []).length && a.deal <= 35 && !hiddenShop(a)).sort((x, y) => y.deal - x.deal);
     await send(`✅ <b>ربات قیمت دیوار راه افتاد!</b>\nهر ساعت آگهی‌های ${fmt(CFG.models.length)} مدل آیفون رو توی کل ایران بررسی می‌کنم و فرصت‌های خرید ${esc(city)} رو همین‌جا می‌فرستم. گزارش قیمت: ساعت ${CFG.reportHours.map((h) => fmt(h)).join(' و ')}.\n\nالان ${fmt(Object.keys(ads).length)} آگهی جمع شد و ${fmt(good.length)} فرصت خوب توی ${esc(city)} هست:`);
-    for (const a of good.slice(0, 5)) { await send(dealMsg(a, 'new')); await sleep(400); }
+    for (const a of good.slice(0, 5)) { await send(dealMsg(a, 'new'), dealButtons(a)); await sleep(400); }
     for (const a of deals) state.alerted[a.tok] = a.p;
   } else {
     for (const a of fresh.sort((x, y) => y.deal - x.deal).slice(0, 15)) {
-      await send(dealMsg(a, state.alerted[a.tok] ? 'drop' : 'new'));
+      await send(dealMsg(a, state.alerted[a.tok] ? 'drop' : 'new'), dealButtons(a));
       state.alerted[a.tok] = a.p;
       await sleep(400);
     }
@@ -420,14 +445,15 @@ async function sendReport(pool, estimate, deals, tNow) {
   // ۵) گزارش ۹ صبح و ۸ شب
   const tNow = tehranNow();
   let snapDone = false;
-  for (const h of CFG.reportHours) {
-    const key = `${tNow.date}-${h}`;
-    const due = tNow.hour >= h && tNow.hour < h + 3 && !state.reports[key];
-    if ((due || FORCE_REPORT) && !(FORCE_REPORT && snapDone)) {
-      const snap = await sendReport(pool, estimate, deals, tNow);
-      state.reports[key] = NOW; snapDone = true;
-      history.push({ ts: NOW, snap });
-    }
+  // آخرین نوبت گزارش که وقتش رسیده (امروز یا دیشب). اگه GitHub سر ساعت اجرا نکرد، اولین اجرای بعدی می‌فرستتش
+  const yest = tehranNow(NOW - DAY);
+  const slots = [...CFG.reportHours.map((h) => ({ key: `${yest.date}-${h}`, past: true, h })), ...CFG.reportHours.map((h) => ({ key: `${tNow.date}-${h}`, past: h <= tNow.hour, h }))].filter((x) => x.past);
+  const latest = slots[slots.length - 1];
+  if (FORCE_REPORT || (latest && !state.reports[latest.key])) {
+    const snap = await sendReport(pool, estimate, deals, tNow);
+    if (latest) state.reports[latest.key] = NOW;
+    snapDone = true;
+    history.push({ ts: NOW, snap });
   }
   if (!snapDone && (!history.length || NOW - history[history.length - 1].ts > 6 * HOUR)) history.push({ ts: NOW, snap: snapshot(pool) });
 

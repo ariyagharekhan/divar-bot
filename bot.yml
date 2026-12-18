@@ -1,0 +1,58 @@
+name: ربات قیمت دیوار
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'   # هر ۲۰ دقیقه (GitHub بعضی اجراها رو جا می‌ندازه یا دیر اجرا می‌کنه)
+  workflow_dispatch:
+    inputs:
+      report:
+        description: 'همین الان گزارش قیمت بفرست'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: divar-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      TZ: Asia/Tehran
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Load saved data
+        run: |
+          mkdir -p data
+          if git ls-remote --exit-code --heads origin data >/dev/null 2>&1; then
+            git fetch -q --depth 1 origin data
+            git archive FETCH_HEAD | tar -x -C data
+          fi
+          ls -la data
+
+      - name: Scan Divar
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FORCE_REPORT: ${{ inputs.report }}
+        run: node scan.js
+
+      - name: Save data
+        if: always()
+        run: |
+          cd data
+          [ -f ads.json ] || exit 0
+          git init -q
+          git checkout -q -b data
+          git add -A
+          git -c user.name="divar-bot" -c user.email="divar-bot@users.noreply.github.com" commit -qm "data $(date -u +%FT%TZ)"
+          git push -qf "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" data
